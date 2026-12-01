@@ -1,9 +1,10 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  Download, Github, Copy, Check, Save, RefreshCw, FileCode2, ExternalLink, Rocket, History, AlertTriangle, Loader2,
+  Download, Github, Copy, Check, Save, RefreshCw, FileCode2, ExternalLink, Rocket, History, AlertTriangle, Loader2, FileArchive,
 } from 'lucide-react';
 import { isCloud, supabase, useTable, getCurrentTeam } from '../lib/db.js';
 import { PageHead, fmtDate } from '../components/ui.jsx';
+import { lerZip, diffStats } from '../lib/zipImport.js';
 
 const DEFAULT_REPO = '';
 
@@ -55,6 +56,8 @@ export default function Codigo() {
   const [ok, setOk] = useState('');
   const [copied, setCopied] = useState(false);
   const changes = useTable('code_changes');
+  const [imp, setImp] = useState(null); // importação do zip em conferência
+  const zipRef = useRef(null);
 
   const repo = status?.repo || DEFAULT_REPO;
   const branch = status?.branch || 'main';
@@ -124,6 +127,40 @@ export default function Codigo() {
     }
   }
 
+  // ---------- importar o .zip exportado do Pybricks ----------
+  async function escolherZip(e) {
+    const arquivo = e.target.files?.[0];
+    e.target.value = ''; // permite escolher o mesmo arquivo de novo
+    if (!arquivo) return;
+    if (dirty && !confirm('Você tem mudanças não salvas no arquivo aberto. Continuar com a importação?')) return;
+    setBusy('zip'); setErr(''); setOk(''); setImp(null);
+    try {
+      const r = await lerZip(arquivo, files);
+      // para os alterados, baixa a versão atual só para contar as linhas que mudaram
+      const antigos = await Promise.all(r.itens.filter((i) => i.status === 'alterado').map((i) => call('file', { path: i.path }).then((f) => [i.path, f.content])));
+      const diffs = Object.fromEntries(antigos.map(([path, antes]) => [path, diffStats(antes, r.itens.find((i) => i.path === path).texto)]));
+      setImp({ ...r, diffs, zip: arquivo.name, marcados: new Set(r.itens.filter((i) => i.status === 'alterado').map((i) => i.path)),
+        msg: `Importado do Pybricks (${arquivo.name})` });
+    } catch (x) { setErr(x.message); } finally { setBusy(''); }
+  }
+
+  async function publicarImportacao() {
+    const escolhidos = imp.itens.filter((i) => imp.marcados.has(i.path));
+    if (!escolhidos.length) return;
+    const problemas = escolhidos.flatMap((i) => checkPython(i.texto).map((p) => `${i.path} · ${p}`));
+    if (problemas.length && !confirm(`Encontrei possíveis erros no código:\n\n• ${problemas.slice(0, 8).join('\n• ')}\n\nPublicar mesmo assim?`)) return;
+    setBusy('importar'); setErr(''); setOk('');
+    try {
+      const r = await call('save_many', { files: escolhidos.map((i) => ({ path: i.path, content: i.texto })), message: imp.msg.trim() });
+      setOk(`${r.arquivos} ${r.arquivos === 1 ? 'arquivo publicado' : 'arquivos publicados'} no GitHub, num commit só.`);
+      setImp(null);
+      const [tree, log] = await Promise.all([call('tree'), call('commits')]);
+      setFiles(tree.files || []); setCommits(log.commits || []);
+      if (current && escolhidos.some((i) => i.path === current.path)) { const f = await call('file', { path: current.path }); setCurrent({ ...f, original: f.content }); }
+    } catch (x) { setErr(x.message); } finally { setBusy(''); }
+  }
+  const marcar = (path) => setImp((v) => { const m = new Set(v.marcados); if (m.has(path)) m.delete(path); else m.add(path); return { ...v, marcados: m }; });
+
   function onKey(e) {
     // Tab insere 4 espaços (Python depende da indentação)
     if (e.key !== 'Tab') return;
@@ -167,6 +204,11 @@ export default function Codigo() {
               {copied ? <Check size={16} /> : <Copy size={16} />} {copied ? 'Copiado' : 'Copiar git clone'}
             </button>
             <a className="btn" href="https://code.pybricks.com" target="_blank" rel="noreferrer"><ExternalLink size={16} /> Abrir Pybricks</a>
+            <input ref={zipRef} type="file" accept=".zip,application/zip,application/x-zip-compressed" hidden aria-label="Arquivo .zip do Pybricks" onChange={escolherZip} />
+            <button className="btn dark" disabled={!!busy || !status?.canWrite} onClick={() => zipRef.current?.click()}
+              title={status?.canWrite ? 'Escolha o .zip que você exportou do Pybricks' : 'Falta o token do GitHub da equipe'}>
+              {busy === 'zip' ? <Loader2 size={16} className="spin" /> : <FileArchive size={16} />} Importar .zip do Pybricks
+            </button>
             {status?.canRedeploy && <button className="btn dark" disabled={!!busy} onClick={redeploy}><Rocket size={16} /> Redeploy do site</button>}
             <button className="btn" title="Atualizar" aria-label="Atualizar" onClick={loadAll}><RefreshCw size={16} /></button>
           </div>
@@ -183,6 +225,45 @@ export default function Codigo() {
       )}
       {err && <div className="error">{err}</div>}
       {ok && <div className="tag green" style={{ padding: '8px 12px', marginBottom: 14, whiteSpace: 'normal' }}>{ok}</div>}
+
+      {imp && (
+        <div className="card stack" style={{ marginBottom: 16 }}>
+          <div className="card-head">
+            <h2><FileArchive size={15} style={{ verticalAlign: -2 }} /> Importar do Pybricks · <span className="muted">{imp.zip}</span></h2>
+            <span className="muted" style={{ fontSize: 13 }}>
+              {imp.itens.filter((i) => i.status === 'alterado').length} alterado(s) · {imp.itens.filter((i) => i.status === 'novo').length} novo(s) · {imp.itens.filter((i) => i.status === 'igual').length} igual(is)
+            </span>
+          </div>
+          <div className="table-wrap" tabIndex={0}>
+            <table className="table">
+              <thead><tr><th style={{ width: 36 }} /><th>Arquivo</th><th>O que acontece</th><th>Linhas</th></tr></thead>
+              <tbody>
+                {imp.itens.map((i) => {
+                  const n = sortieNumber(i.path), d = imp.diffs[i.path];
+                  return (
+                    <tr key={i.path}>
+                      <td><input type="checkbox" aria-label={`Publicar ${i.path}`} checked={imp.marcados.has(i.path)} disabled={i.status === 'igual'} onChange={() => marcar(i.path)} /></td>
+                      <td><code>{i.path}</code> {n > 0 && <span className="tag blue">Saída {n}</span>}{i.path === 'main.py' && <span className="tag dark">principal</span>}</td>
+                      <td>{i.status === 'alterado' ? <span className="tag amber">Atualiza o arquivo</span> : i.status === 'novo' ? <span className="tag green">Arquivo novo</span> : <span className="tag">Já está igual</span>}</td>
+                      <td className="muted">{i.status === 'alterado' && d ? `+${d.mais} −${d.menos}` : i.status === 'novo' ? `${i.texto.split('\n').length} linhas` : '—'}</td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+          {imp.avisos.map((a) => <div key={a} className="tag amber" style={{ whiteSpace: 'normal', padding: '6px 10px' }}><AlertTriangle size={12} /> {a}</div>)}
+          {imp.foraDoZip.length > 0 && <small className="muted">Não vieram no zip e ficam como estão: {imp.foraDoZip.join(', ')}.</small>}
+          {imp.ignorados.length > 0 && <small className="muted">Ignorados (não são .py): {imp.ignorados.join(', ')}.</small>}
+          <div className="row" style={{ flexWrap: 'nowrap' }}>
+            <input type="text" aria-label="Descrição da importação" value={imp.msg} onChange={(e) => setImp({ ...imp, msg: e.target.value })} placeholder="O que mudou?" />
+            <button className="btn primary" disabled={!imp.marcados.size || !!busy} onClick={publicarImportacao}>
+              {busy === 'importar' ? <Loader2 size={16} className="spin" /> : <Save size={16} />} Publicar {imp.marcados.size} {imp.marcados.size === 1 ? 'arquivo' : 'arquivos'}
+            </button>
+            <button className="btn" disabled={!!busy} onClick={() => setImp(null)}>Cancelar</button>
+          </div>
+        </div>
+      )}
 
       {isCloud && repo && (
         <div className="split">

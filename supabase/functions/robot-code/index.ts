@@ -74,7 +74,7 @@ Deno.serve(async (req: Request) => {
   const { data: ok, error: accessError } = await sb.rpc("is_team_member");
   if (accessError || !ok) return reply({ error: "Sua conta não está liberada para a equipe." }, 403);
 
-  let body: { action?: string; path?: string; content?: string; sha?: string; message?: string; team_id?: string; repo?: string; token?: string } = {};
+  let body: { action?: string; path?: string; content?: string; sha?: string; message?: string; team_id?: string; repo?: string; token?: string; files?: unknown } = {};
   try { body = await req.json(); } catch { /* corpo vazio */ }
 
   // Equipe: só quem é membro dela usa o repositório e o token dela
@@ -160,6 +160,60 @@ Deno.serve(async (req: Request) => {
           team_id: teamId, repo: REPO, path, message: message.split("\n")[0], commit_sha: data.commit?.sha, commit_url: data.commit?.html_url, author_email: email, kind: "commit",
         });
         return reply({ sha: data.content?.sha, commit: { sha: data.commit?.sha, url: data.commit?.html_url } });
+      }
+
+      case "save_many": {
+        // vários arquivos num commit só (importação do zip do Pybricks): API de Git do GitHub
+        if (!TOKEN) return reply({ error: "Salvar pelo site ainda não está ligado para esta equipe: o administrador cadastra o token do GitHub na tela Equipe." }, 503);
+        const lista = Array.isArray(body.files) ? body.files as { path?: unknown; content?: unknown }[] : [];
+        if (!lista.length || lista.length > 60) return reply({ error: "Envie de 1 a 60 arquivos." }, 400);
+        const arquivos: { path: string; content: string }[] = [];
+        for (const f of lista) {
+          const path = safePath(f.path);
+          const content = String(f.content ?? "");
+          if (!path || !EDITABLE.test(path)) return reply({ error: "Só dá para salvar arquivos de texto (.py, .md, ...)." }, 400);
+          if (content.length > 200_000) return reply({ error: `${path} é grande demais.` }, 400);
+          if (arquivos.some((a) => a.path === path)) return reply({ error: `${path} veio repetido.` }, 400);
+          arquivos.push({ path, content });
+        }
+        const { data: user } = await sb.auth.getUser();
+        const email = user?.user?.email ?? "equipe";
+        const titulo = String(body.message ?? "").trim().slice(0, 200) || `Atualiza ${arquivos.length} arquivos`;
+        const message = `${titulo}\n\n${arquivos.map((a) => `- ${a.path}`).join("\n")}\n\nEnviado pela plataforma Rabbitech por ${email}`;
+
+        const ref = await gh(`/git/ref/heads/${BRANCH}`);
+        if (!ref.ok) return reply({ error: await ghError(ref) }, 502);
+        const headSha = (await ref.json()).object?.sha as string;
+        const head = await gh(`/git/commits/${headSha}`);
+        if (!head.ok) return reply({ error: await ghError(head) }, 502);
+        const baseTree = (await head.json()).tree?.sha as string;
+
+        const tree = await gh(`/git/trees`, {
+          method: "POST", headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ base_tree: baseTree, tree: arquivos.map((a) => ({ path: a.path, mode: "100644", type: "blob", content: a.content })) }),
+        });
+        if (!tree.ok) return reply({ error: await ghError(tree) }, 502);
+        const treeSha = (await tree.json()).sha as string;
+
+        const commit = await gh(`/git/commits`, {
+          method: "POST", headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ message, tree: treeSha, parents: [headSha] }),
+        });
+        if (!commit.ok) return reply({ error: await ghError(commit) }, 502);
+        const novo = await commit.json();
+
+        // sem force: se alguém publicou no meio do caminho, o GitHub recusa e nada é perdido
+        const mover = await gh(`/git/refs/heads/${BRANCH}`, {
+          method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ sha: novo.sha, force: false }),
+        });
+        if (mover.status === 422) return reply({ error: "Alguém publicou no GitHub enquanto você importava. Recarregue a página e importe o zip de novo." }, 409);
+        if (!mover.ok) return reply({ error: await ghError(mover) }, 502);
+
+        await sb.from("code_changes").insert({
+          team_id: teamId, repo: REPO, path: arquivos.length === 1 ? arquivos[0].path : `${arquivos.length} arquivos`,
+          message: titulo, commit_sha: novo.sha, commit_url: novo.html_url, author_email: email, kind: "commit",
+        });
+        return reply({ ok: true, arquivos: arquivos.length, commit: { sha: novo.sha, url: novo.html_url } });
       }
 
       case "redeploy": {
